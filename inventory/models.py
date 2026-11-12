@@ -571,3 +571,84 @@ class StockReportChange(models.Model):
 
     def __str__(self):
         return f"{self.report_id} {self.old_status or '-'} to {self.new_status or '-'}"
+
+
+class OrderLine(models.Model):
+    """Something to buy: from a low-stock report, or entered by hand.
+
+    `quantity` is in purchase units, which is what the buyer orders. Vendor
+    packaging is the buyer's to account for, so the unit is free text. The
+    status history is in OrderLineChange; ordered_at and received_at are kept
+    alongside so lead time reads without a join.
+    """
+
+    class Status(models.TextChoices):
+        NEEDED = "needed", "Needed"
+        ORDERED = "ordered", "Ordered"
+        RECEIVED = "received", "Received"
+        CANCELLED = "cancelled", "Cancelled"
+
+    class Source(models.TextChoices):
+        REPORT = "report", "Stock report"
+        MANUAL = "manual", "Entered by hand"
+
+    part = models.ForeignKey(Part, on_delete=models.PROTECT, related_name="order_lines")
+    quantity = models.PositiveIntegerField(help_text="How many to buy, in the purchase unit.")
+    unit = models.CharField(
+        max_length=64, help_text='Purchase unit, for example "each", "pack of 10" or "spool".'
+    )
+    purchase_link = models.URLField(max_length=1000, blank=True)
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.NEEDED, db_index=True
+    )
+    source = models.CharField(max_length=16, choices=Source.choices)
+    report = models.ForeignKey(
+        StockReport,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="order_lines",
+    )
+    notes = models.TextField(
+        blank=True, help_text="Free text for exceptions. Anyone who can manage orders may edit it."
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    ordered_at = models.DateTimeField(null=True, blank=True)
+    received_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        permissions = (("manage_orders", "Can place and receive orders"),)
+
+    def __str__(self):
+        return f"{self.part.part_number} x{self.quantity} {self.unit} ({self.get_status_display()})"
+
+    @property
+    def is_open(self):
+        return self.status in (self.Status.NEEDED, self.Status.ORDERED)
+
+
+class OrderLineChange(models.Model):
+    """One status change to an order line. Append-only, like StockReportChange."""
+
+    line = models.ForeignKey(OrderLine, on_delete=models.CASCADE, related_name="changes")
+    changed_at = models.DateTimeField(default=timezone.now)
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    old_status = models.CharField(max_length=16, blank=True)
+    new_status = models.CharField(max_length=16)
+
+    class Meta:
+        ordering = ("changed_at", "id")
