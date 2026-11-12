@@ -1,0 +1,30 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="px-4 lg:px-8 pt-4 text-sm">
+  <a href="{% url 'admin:index' %}">Home</a> &rsaquo;
+  <a href="{% url 'admin:inventory_orderline_changelist' %}">Order lines</a> &rsaquo;
+  Receive
+</div>
+{% endblock %}
+
+{% block content %}
+<div class="p-4 lg:p-8 max-w-2xl">
+  <p class="mb-4">
+    <strong>{{ line.part.part_number }} {{ line.part.short_name }}</strong><br>
+    Ordered {{ line.quantity }} {{ line.unit }}{% if line.purchase_link %} from <a href="{{ line.purchase_link }}" target="_blank" rel="noopener">{{ line.purchase_link }}</a>{% endif %}.
+  </p>
+  <form method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <p class="mt-4">
+      <button type="submit" class="btn primary">Record receipt</button>
+      <a href="{% url 'admin:inventory_orderline_changelist' %}">Cancel</a>
+    </p>
+  </form>
+  <p class="mt-6 text-sm">
+    Recording a receipt adds this quantity to the part's backstock and closes the line.
+  </p>
+</div>
+{% endblock %}

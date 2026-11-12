@@ -1,0 +1,26 @@
+{% extends "admin/change_list.html" %}
+
+{% block result_list %}
+{% if vendor_summary %}
+<div class="mb-6 p-4 border border-base-200 rounded-default">
+  <h2 class="font-bold mb-2">Open lines by supplier</h2>
+  <table class="w-full text-sm">
+    <thead>
+      <tr><th class="text-left">Supplier</th><th class="text-right">Open lines</th><th class="text-right">Estimate</th><th class="text-right">Avg lead time (days)</th></tr>
+    </thead>
+    <tbody>
+      {% for row in vendor_summary %}
+      <tr>
+        <td>{{ row.vendor }}</td>
+        <td class="text-right">{{ row.open }}</td>
+        <td class="text-right">{% if row.estimate is None %}-{% else %}${{ row.estimate }}{% endif %}</td>
+        <td class="text-right">{% if row.lead_days is None %}-{% else %}{{ row.lead_days }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="mt-2 text-xs">Estimates use the latest known price per part unit times the quantity. Check pack size before buying.</p>
+</div>
+{% endif %}
+{{ block.super }}
+{% endblock %}

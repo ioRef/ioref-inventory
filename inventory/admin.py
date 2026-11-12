@@ -1,12 +1,13 @@
 import logging
+from decimal import Decimal
 from urllib.parse import urlparse
 
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db.models import Count
 from django.http import JsonResponse
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.html import format_html, format_html_join
@@ -16,12 +17,14 @@ from unfold.contrib.filters.admin import RangeDateFilter
 from unfold.decorators import action
 from unfold.widgets import UnfoldAdminSelect2Widget
 
-from . import grid, quick
+from . import grid, ordering, quick
 from .export import csv_response
+from .ordering import days_since_change, estimate, lead_time_days, supplier_of
 from .models import (
     Category,
     Group,
     Location,
+    OrderLine,
     Part,
     PriceObservation,
     StockEvent,
@@ -562,3 +565,215 @@ class StockReportAdmin(ModelAdmin):
             report.status = StockReport.Status.RESOLVED
             report.record_status_change(old_status, request.user)
             report.save()
+
+
+class SupplierFilter(admin.SimpleListFilter):
+    """Filters by the supplier on each part's latest price, as entered there."""
+
+    title = "supplier"
+    parameter_name = "supplier"
+
+    def lookups(self, request, model_admin):
+        names = {supplier_of(line.part) for line in OrderLine.objects.select_related("part")}
+        return [(name, name) for name in sorted(n for n in names if n)]
+
+    def queryset(self, request, queryset):
+        if not self.value():
+            return queryset
+        keep = [line.pk for line in queryset.select_related("part") if supplier_of(line.part) == self.value()]
+        return queryset.filter(pk__in=keep)
+
+
+class ReceiveForm(forms.Form):
+    quantity_received = forms.IntegerField(
+        min_value=1,
+        label="Received, in the part's own unit",
+        help_text="Enter the count in the part's unit, not the purchase unit. A pack of 10 bought as one line is 10 here.",
+    )
+
+
+@admin.register(OrderLine)
+class OrderLineAdmin(ModelAdmin):
+    """Order lines are for people who place orders. Students see nothing here."""
+
+    list_display = (
+        "part",
+        "quantity",
+        "unit",
+        "status",
+        "source",
+        "supplier_name",
+        "buy_link",
+        "estimate_display",
+        "ordered_at",
+        "days_since_change",
+        "receive_link",
+    )
+    list_filter = ("status", "source", SupplierFilter)
+    search_fields = ("part__part_number", "part__short_name", "notes", "purchase_link")
+    readonly_fields = (
+        "status",
+        "source",
+        "report",
+        "created_at",
+        "created_by",
+        "ordered_at",
+        "received_at",
+    )
+    actions = ("mark_ordered", "cancel_lines")
+    change_list_template = "admin/inventory/orderline/change_list.html"
+
+    def _may(self, request):
+        return request.user.has_perm("inventory.manage_orders")
+
+    def has_module_permission(self, request):
+        return self._may(request)
+
+    def has_view_permission(self, request, obj=None):
+        return self._may(request)
+
+    def has_change_permission(self, request, obj=None):
+        return self._may(request)
+
+    def has_add_permission(self, request):
+        return self._may(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj is not None:
+            fields.append("part")
+        return fields
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.source = OrderLine.Source.MANUAL
+            obj.status = OrderLine.Status.NEEDED
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+
+    @admin.display(description="Supplier")
+    def supplier_name(self, obj):
+        return supplier_of(obj.part) or "-"
+
+    @admin.display(description="Buy")
+    def buy_link(self, obj):
+        if not obj.purchase_link:
+            return "-"
+        return format_html('<a href="{}" target="_blank" rel="noopener">Open link</a>', obj.purchase_link)
+
+    @admin.display(description="Estimate")
+    def estimate_display(self, obj):
+        value = estimate(obj)
+        return "-" if value is None else f"${value}"
+
+    @admin.display(description="Days since last change")
+    def days_since_change(self, obj):
+        return days_since_change(obj)
+
+    @admin.display(description="")
+    def receive_link(self, obj):
+        if not obj.is_open:
+            return ""
+        url = reverse("admin:inventory_orderline_receive", args=[obj.pk])
+        return format_html('<a href="{}">Receive</a>', url)
+
+    def get_urls(self):
+        return [
+            path(
+                "<int:pk>/receive/",
+                self.admin_site.admin_view(self.receive_view),
+                name="inventory_orderline_receive",
+            ),
+            *super().get_urls(),
+        ]
+
+    def receive_view(self, request, pk):
+        if not self._may(request):
+            raise PermissionDenied
+        line = get_object_or_404(OrderLine.objects.select_related("part"), pk=pk)
+        if request.method == "POST":
+            form = ReceiveForm(request.POST)
+            if form.is_valid():
+                try:
+                    ordering.receive(line, request.user, form.cleaned_data["quantity_received"])
+                except ValueError as exc:
+                    messages.error(request, str(exc))
+                else:
+                    messages.success(
+                        request,
+                        f"Received {form.cleaned_data['quantity_received']} of {line.part.part_number}. Backstock updated.",
+                    )
+                    return redirect("admin:inventory_orderline_changelist")
+        else:
+            form = ReceiveForm(initial={"quantity_received": line.quantity})
+        context = {
+            **self.admin_site.each_context(request),
+            "opts": self.model._meta,
+            "title": f"Receive {line.part.part_number}",
+            "line": line,
+            "form": form,
+        }
+        return render(request, "admin/inventory/orderline/receive.html", context)
+
+    @admin.action(description="Mark selected lines ordered")
+    def mark_ordered(self, request, queryset):
+        if not self._may(request):
+            raise PermissionDenied
+        done = skipped = 0
+        for line in queryset:
+            try:
+                ordering.mark_ordered(line, request.user)
+                done += 1
+            except ValueError:
+                skipped += 1
+        messages.success(request, f"{done} marked ordered; {skipped} skipped (not needed).")
+
+    @admin.action(description="Cancel selected open lines")
+    def cancel_lines(self, request, queryset):
+        if not self._may(request):
+            raise PermissionDenied
+        done = skipped = 0
+        for line in queryset:
+            try:
+                ordering.cancel(line, request.user)
+                done += 1
+            except ValueError:
+                skipped += 1
+        messages.success(request, f"{done} cancelled; {skipped} skipped (already closed).")
+
+    def changelist_view(self, request, extra_context=None):
+        extra_context = {**(extra_context or {})}
+        if self._may(request):
+            extra_context["vendor_summary"] = vendor_summary()
+        return super().changelist_view(request, extra_context)
+
+
+def vendor_summary():
+    """Open lines grouped by supplier, with the estimate and lead time for each."""
+    open_lines = list(
+        OrderLine.objects.filter(status__in=(OrderLine.Status.NEEDED, OrderLine.Status.ORDERED))
+        .select_related("part")
+        .order_by("id")
+    )
+    received = list(
+        OrderLine.objects.filter(status=OrderLine.Status.RECEIVED).exclude(ordered_at=None).select_related("part")
+    )
+    groups = {}
+    for line in open_lines:
+        groups.setdefault(supplier_of(line.part) or "No supplier", []).append(line)
+    rows = []
+    for supplier, lines in sorted(groups.items()):
+        totals = [value for value in (estimate(line) for line in lines) if value is not None]
+        supplier_received = [line for line in received if (supplier_of(line.part) or "No supplier") == supplier]
+        rows.append(
+            {
+                "vendor": supplier,
+                "open": len(lines),
+                "estimate": sum(totals, Decimal("0")) if totals else None,
+                "lead_days": lead_time_days(supplier_received),
+            }
+        )
+    return rows
