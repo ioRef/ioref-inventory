@@ -15,6 +15,7 @@ from inventory.models import (
     StockEvent,
     Tag,
 )
+from inventory.ordering import on_report_filed
 from inventory.reports import notify
 
 from .serializers import (
@@ -159,6 +160,7 @@ class PartViewSet(viewsets.ModelViewSet):
                 return Response(StockReportSerializer(existing).data)
             report = serializer.save(part=part)
             notify(report)
+            on_report_filed(report)
             return Response(
                 StockReportSerializer(report).data, status=status.HTTP_201_CREATED
             )
