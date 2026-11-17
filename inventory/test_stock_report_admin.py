@@ -86,24 +86,26 @@ class StockReportAdminTests(TestCase):
         self.assertEqual(row["notes"], "")
 
     def test_history_text_reads_as_original_report_then_changes(self):
-        self.set_status("order_placed")
+        self.set_status("other")
         history = self.rows()[0]["history"].split("\n")
         self.assertEqual(
             history[0],
             "Oct. 28, 2026, 10:05 a.m.: Original report by rzachari@andrew.cmu.edu: Out of stock",
         )
-        self.assertTrue(history[1].endswith(": updated to Order placed by Robert Zacharias"))
+        self.assertTrue(history[1].endswith(": updated to Other (see notes) by Robert Zacharias"))
 
     def test_each_status_change_is_appended_to_history(self):
-        self.set_status("order_placed")
-        self.set_status("order_received")
+        self.set_status("other")
+        self.set_status("part_unavailable")
         self.assertEqual(self.report.changes.count(), 2)
-        self.assertEqual(self.report.changes.last().new_status, "order_received")
+        self.assertEqual(self.report.changes.last().new_status, "part_unavailable")
         self.assertEqual(len(self.report.history_lines()), 3)
 
-    def test_status_gains_order_received_and_resolved(self):
-        self.assertIn("order_received", [c for c, _ in StockReport.Status.choices])
-        self.assertIn("resolved", [c for c, _ in StockReport.Status.choices])
+    def test_order_statuses_are_retired_and_resolved_remains(self):
+        choices = [c for c, _ in StockReport.Status.choices]
+        self.assertNotIn("order_received", choices)
+        self.assertNotIn("order_placed", choices)
+        self.assertIn("resolved", choices)
 
     def test_resolving_sets_resolved_at_and_last_updated_by(self):
         self.set_status("resolved")
@@ -114,7 +116,7 @@ class StockReportAdminTests(TestCase):
 
     def test_moving_away_from_resolved_clears_resolved_at(self):
         self.set_status("resolved")
-        self.set_status("order_queued")
+        self.set_status("other")
         self.report.refresh_from_db()
         self.assertIsNone(self.report.resolved_at)
 

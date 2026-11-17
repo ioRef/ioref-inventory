@@ -19,7 +19,7 @@ from unfold.widgets import UnfoldAdminSelect2Widget
 
 from . import grid, ordering, quick
 from .export import csv_response
-from .ordering import days_since_change, estimate, lead_time_days, supplier_of
+from .ordering import days_since_change, estimate, lead_time_days, order_rows, supplier_of
 from .models import (
     Category,
     Group,
@@ -488,6 +488,7 @@ class StockReportAdmin(ModelAdmin):
     def get_urls(self):
         return [
             path("data/", self.admin_site.admin_view(self.data_view), name="inventory_stockreport_data"),
+            path("orders/bulk/", self.admin_site.admin_view(self.order_bulk_view), name="inventory_stockreport_orders_bulk"),
             *super().get_urls(),
         ]
 
@@ -498,6 +499,8 @@ class StockReportAdmin(ModelAdmin):
             return super().changelist_view(request, extra_context)
         if not self.has_view_or_change_permission(request):
             raise PermissionDenied
+        can_order = request.user.has_perm("inventory.manage_orders")
+        show_all = request.GET.get("all") == "1"
         return render(
             request,
             "admin/inventory/stockreport/change_list.html",
@@ -507,8 +510,39 @@ class StockReportAdmin(ModelAdmin):
                 "opts": self.model._meta,
                 "data_url": reverse("admin:inventory_stockreport_data"),
                 "action_url": request.path,
+                "order_bulk_url": reverse("admin:inventory_stockreport_orders_bulk"),
+                "can_order": can_order,
+                "show_all": show_all,
+                "order_rows": order_rows(show_all=show_all),
+                "vendor_rows": vendor_summary(),
+                "add_order_url": reverse("admin:inventory_orderline_add"),
             },
         )
+
+    def order_bulk_view(self, request):
+        """Mark selected order lines ordered or cancelled. Receiving has its own page, since it needs a quantity."""
+        if request.method != "POST":
+            return redirect("admin:inventory_stockreport_changelist")
+        if not request.user.has_perm("inventory.manage_orders"):
+            raise PermissionDenied
+        action = request.POST.get("action")
+        ids = [int(pk) for pk in request.POST.getlist("line") if pk.isdigit()]
+        lines = list(OrderLine.objects.filter(pk__in=ids).select_related("part"))
+        if action not in ("mark_ordered", "cancel") or not lines:
+            messages.error(request, "Select at least one order line and an action.")
+        else:
+            change = ordering.mark_ordered if action == "mark_ordered" else ordering.cancel
+            done = skipped = 0
+            for line in lines:
+                try:
+                    change(line, request.user)
+                    done += 1
+                except ValueError:
+                    skipped += 1
+            verb = "marked ordered" if action == "mark_ordered" else "cancelled"
+            messages.success(request, f"{done} {verb}; {skipped} skipped (wrong status for that action).")
+        url = reverse("admin:inventory_stockreport_changelist")
+        return redirect(f"{url}?all=1" if request.POST.get("show_all") == "1" else url)
 
     def data_view(self, request):
         if not self.has_view_or_change_permission(request):
@@ -706,7 +740,7 @@ class OrderLineAdmin(ModelAdmin):
                         request,
                         f"Received {form.cleaned_data['quantity_received']} of {line.part.part_number}. Backstock updated.",
                     )
-                    return redirect("admin:inventory_orderline_changelist")
+                    return redirect("admin:inventory_stockreport_changelist")
         else:
             form = ReceiveForm(initial={"quantity_received": line.quantity})
         context = {
@@ -745,10 +779,15 @@ class OrderLineAdmin(ModelAdmin):
         messages.success(request, f"{done} cancelled; {skipped} skipped (already closed).")
 
     def changelist_view(self, request, extra_context=None):
-        extra_context = {**(extra_context or {})}
-        if self._may(request):
-            extra_context["vendor_summary"] = vendor_summary()
-        return super().changelist_view(request, extra_context)
+        # Order lines are managed on the stock page now.
+        return redirect("admin:inventory_stockreport_changelist")
+
+    def get_changeform_initial_data(self, request):
+        initial = super().get_changeform_initial_data(request)
+        for key in ("part", "quantity", "unit", "purchase_link"):
+            if key in request.GET:
+                initial[key] = request.GET[key]
+        return initial
 
 
 def vendor_summary():

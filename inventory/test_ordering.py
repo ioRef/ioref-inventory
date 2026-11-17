@@ -236,18 +236,18 @@ class OrderAdminAccessTests(TestCase):
         from django.contrib.auth.models import Permission
 
         perm = Permission.objects.get(codename="manage_orders")
-        self.admin_user.user_permissions.add(perm)
+        self.admin_user.user_permissions.add(perm, Permission.objects.get(codename="view_stockreport"))
 
-    def test_student_cannot_open_the_order_list(self):
-        self.client.force_login(self.student)
-        response = self.client.get(reverse("admin:inventory_orderline_changelist"))
-        self.assertEqual(response.status_code, 403)
-
-    def test_order_manager_can_open_the_order_list_and_summary(self):
+    def test_order_list_now_redirects_to_the_stock_page(self):
         self.client.force_login(self.admin_user)
         response = self.client.get(reverse("admin:inventory_orderline_changelist"))
+        self.assertRedirects(response, reverse("admin:inventory_stockreport_changelist"), fetch_redirect_response=False)
+
+    def test_order_manager_sees_the_supplier_summary_on_the_stock_page(self):
+        self.client.force_login(self.admin_user)
+        response = self.client.get(reverse("admin:inventory_stockreport_changelist"))
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Open lines by supplier")
+        self.assertContains(response, "Orders by supplier")
 
     def test_student_cannot_receive_a_line(self):
         self.client.force_login(self.student)
@@ -263,7 +263,7 @@ class OrderAdminAccessTests(TestCase):
         response = self.client.post(
             reverse("admin:inventory_orderline_receive", args=[self.line.pk]), {"quantity_received": 3}
         )
-        self.assertRedirects(response, reverse("admin:inventory_orderline_changelist"))
+        self.assertRedirects(response, reverse("admin:inventory_stockreport_changelist"), fetch_redirect_response=False)
         self.line.refresh_from_db()
         self.assertEqual(self.line.status, OrderLine.Status.RECEIVED)
         self.assertEqual(StockEvent.objects.filter(kind="backstock", quantity=3).count(), 1)
@@ -306,3 +306,86 @@ class PlanOrderLinesCommandTests(TestCase):
         self.assertIn("refill from backstock", text)
         self.assertIn("order 5 each", text)
         self.assertEqual(OrderLine.objects.count(), 0)
+
+
+class MergedStockPageTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import Permission
+
+        self.part = Part.objects.create(part_number="5001", short_name="Merged", min_quantity=2, max_quantity=10)
+        stock(self.part, StockEvent.Kind.INVENTORY, 1)
+        stock(self.part, StockEvent.Kind.BACKSTOCK, 0)
+        self.report = StockReport.objects.create(part=self.part, kind="out", reported_by="x@andrew.cmu.edu")
+        self.quiet = Part.objects.create(part_number="5002", short_name="Quiet", min_quantity=2)
+        stock(self.quiet, StockEvent.Kind.INVENTORY, 9)
+        self.line = OrderLine.objects.create(part=self.part, quantity=9, unit="each", source="report", report=self.report)
+        self.admin_user = User.objects.create_user("buyer@andrew.cmu.edu", is_staff=True)
+        self.admin_user.user_permissions.add(Permission.objects.get(codename="manage_orders"))
+        self.student = User.objects.create_user("student@andrew.cmu.edu", is_staff=True)
+        view_reports = Permission.objects.get(codename="view_stockreport")
+        self.admin_user.user_permissions.add(view_reports)
+        self.student.user_permissions.add(view_reports)
+        self.url = reverse("admin:inventory_stockreport_changelist")
+
+    def test_default_rows_are_only_parts_that_need_something(self):
+        numbers = [row["part"].part_number for row in ordering.order_rows()]
+        self.assertEqual(numbers, ["5001"])
+
+    def test_show_all_includes_every_active_part(self):
+        numbers = [row["part"].part_number for row in ordering.order_rows(show_all=True)]
+        self.assertEqual(numbers, ["5001", "5002"])
+
+    def test_row_shows_floor_backstock_and_total(self):
+        row = ordering.order_rows()[0]
+        self.assertEqual((row["on_floor"], row["backstock"], row["total"]), (1, 0, 1))
+
+    def test_all_parameter_switches_the_page_to_every_part(self):
+        self.client.force_login(self.admin_user)
+        self.assertContains(self.client.get(self.url), "5001")
+        self.assertNotContains(self.client.get(self.url), "5002")
+        self.assertContains(self.client.get(self.url + "?all=1"), "5002")
+
+    def test_student_sees_the_page_without_order_controls(self):
+        self.client.force_login(self.student)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'name="line"')
+        self.assertNotContains(response, "Add order")
+
+    def test_bulk_mark_ordered_changes_the_selected_lines(self):
+        self.client.force_login(self.admin_user)
+        response = self.client.post(
+            reverse("admin:inventory_stockreport_orders_bulk"),
+            {"action": "mark_ordered", "line": [self.line.pk]},
+        )
+        self.assertRedirects(response, self.url, fetch_redirect_response=False)
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.status, OrderLine.Status.ORDERED)
+
+    def test_bulk_cancel_changes_the_selected_lines(self):
+        self.client.force_login(self.admin_user)
+        self.client.post(
+            reverse("admin:inventory_stockreport_orders_bulk"),
+            {"action": "cancel", "line": [self.line.pk]},
+        )
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.status, OrderLine.Status.CANCELLED)
+
+    def test_student_cannot_bulk_change_lines(self):
+        self.client.force_login(self.student)
+        response = self.client.post(
+            reverse("admin:inventory_stockreport_orders_bulk"),
+            {"action": "mark_ordered", "line": [self.line.pk]},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.status, OrderLine.Status.NEEDED)
+
+    def test_add_order_link_prefills_the_part_and_quantity(self):
+        self.client.force_login(self.admin_user)
+        response = self.client.get(
+            reverse("admin:inventory_orderline_add") + "?part=%d&quantity=7&unit=each" % self.part.pk
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["adminform"].form.initial["quantity"], "7")
+        self.assertEqual(response.context["adminform"].form.initial["part"], str(self.part.pk))

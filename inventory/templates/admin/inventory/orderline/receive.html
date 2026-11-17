@@ -4,7 +4,7 @@
 {% block breadcrumbs %}
 <div class="px-4 lg:px-8 pt-4 text-sm">
   <a href="{% url 'admin:index' %}">Home</a> &rsaquo;
-  <a href="{% url 'admin:inventory_orderline_changelist' %}">Order lines</a> &rsaquo;
+  <a href="{% url 'admin:inventory_stockreport_changelist' %}">Stock</a> &rsaquo;
   Receive
 </div>
 {% endblock %}
@@ -20,7 +20,7 @@
     {{ form.as_p }}
     <p class="mt-4">
       <button type="submit" class="btn primary">Record receipt</button>
-      <a href="{% url 'admin:inventory_orderline_changelist' %}">Cancel</a>
+      <a href="{% url 'admin:inventory_stockreport_changelist' %}">Cancel</a>
     </p>
   </form>
   <p class="mt-6 text-sm">

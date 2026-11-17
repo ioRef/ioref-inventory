@@ -28,10 +28,98 @@
   table.bulk-sheet thead tr.filters th.sticky-check { background: #fdfdfd; z-index: 4; }
   table.bulk-sheet tr.selected td.sticky-check { background: #eef8f1; }
   .part-number { font-family: monospace; }
+  .orders-panel { margin: .5rem 0 1.5rem; }
+  .orders-panel h2 { font-weight: 700; font-size: 1.1rem; margin: .25rem 0 .5rem; }
+  .orders-panel table { width: 100%; border-collapse: collapse; font-size: .9rem; margin-bottom: .75rem; }
+  .orders-panel th, .orders-panel td { padding: .35rem .5rem; border-bottom: 1px solid #f2f2f2; text-align: left; vertical-align: top; }
+  .orders-panel th.num, .orders-panel td.num { text-align: right; white-space: nowrap; }
+  .orders-panel thead th { background: #f2f2f2; }
+  .orders-panel tr.needs td { background: #fdfdfd; }
+  .orders-panel .line { display: block; margin-bottom: .25rem; }
+  .orders-panel .summary-note { font-size: .8rem; color: #636466; }
+  .orders-panel .filter-row { display: flex; align-items: center; gap: .75rem; margin-bottom: .5rem; }
+  .reports-heading { font-weight: 700; font-size: 1.1rem; margin: 1.5rem 0 .25rem; }
 </style>
 {% endblock %}
 
 {% block content %}
+<section class="orders-panel">
+  <h2>Orders by supplier</h2>
+  {% if vendor_rows %}
+  <table>
+    <thead><tr><th>Supplier</th><th class="num">Open lines</th><th class="num">Estimate</th><th class="num">Avg lead time (days)</th></tr></thead>
+    <tbody>
+      {% for row in vendor_rows %}
+      <tr>
+        <td>{{ row.vendor }}</td>
+        <td class="num">{{ row.open }}</td>
+        <td class="num">{% if row.estimate is None %}-{% else %}${{ row.estimate }}{% endif %}</td>
+        <td class="num">{% if row.lead_days is None %}-{% else %}{{ row.lead_days }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="summary-note">Estimates use the latest known price per part unit times the quantity. Check pack size before buying.</p>
+  {% else %}
+  <p class="summary-note">No open order lines.</p>
+  {% endif %}
+
+  <form method="get" class="filter-row">
+    <label><input type="checkbox" name="all" value="1" id="order-show-all" {% if show_all %}checked{% endif %}> Show every active part, for planning</label>
+    <noscript><button type="submit" class="btn">Apply</button></noscript>
+  </form>
+
+  <form method="post" action="{{ order_bulk_url }}" id="order-bulk-form">
+    {% csrf_token %}
+    <input type="hidden" name="show_all" value="{% if show_all %}1{% endif %}">
+    {% if can_order %}
+    <div class="sheet-actions" style="margin-bottom:.5rem">
+      <button type="submit" name="action" value="mark_ordered" class="btn primary">Mark selected ordered</button>
+      <button type="submit" name="action" value="cancel" class="btn">Cancel selected</button>
+    </div>
+    {% endif %}
+    <table>
+      <thead>
+        <tr>
+          <th>Part</th><th>Name</th><th>Supplier</th>
+          <th class="num">On floor</th><th class="num">Backstock</th><th class="num">Total</th>
+          <th class="num">Min</th><th class="num">Max</th>
+          <th>Reports</th><th>Orders</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in order_rows %}
+        <tr class="needs">
+          <td class="part-number">{{ row.part.part_number }}</td>
+          <td>{{ row.part.short_name }}</td>
+          <td>{{ row.supplier|default:"-" }}</td>
+          <td class="num">{% if row.on_floor is None %}-{% else %}{{ row.on_floor }}{% endif %}</td>
+          <td class="num">{% if row.backstock is None %}-{% else %}{{ row.backstock }}{% endif %}</td>
+          <td class="num">{% if row.total is None %}-{% else %}{{ row.total }}{% endif %}</td>
+          <td class="num">{{ row.minimum|default_if_none:"-" }}</td>
+          <td class="num">{{ row.maximum|default_if_none:"-" }}</td>
+          <td>{% for report in row.reports %}<span class="line">{{ report.get_kind_display }}, {{ report.reported_by }}, {{ report.reported_at|date:"M j" }}</span>{% empty %}-{% endfor %}</td>
+          <td>
+            {% for line in row.lines %}
+            <span class="line">
+              {% if can_order %}<label><input type="checkbox" name="line" value="{{ line.pk }}"></label>{% endif %}
+              {{ line.quantity }} {{ line.unit }}, {{ line.get_status_display }}, {{ line.days_since }} d since change
+              {% if line.purchase_link %}, <a href="{{ line.purchase_link }}" target="_blank" rel="noopener">Open link</a>{% endif %}
+              {% if can_order %}, <a href="{% url 'admin:inventory_orderline_receive' line.pk %}">Receive</a>{% endif %}
+            </span>
+            {% empty %}-{% endfor %}
+          </td>
+          <td>{% if can_order %}<a href="{{ add_order_url }}?part={{ row.part.pk }}&amp;quantity={{ row.suggested }}&amp;unit={{ row.part.unit|urlencode }}">Add order</a>{% endif %}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="11" class="summary-note">Nothing needs ordering right now. Tick "Show every active part" to plan from the full list.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </form>
+</section>
+
+<h2 class="reports-heading">All reports</h2>
 <div class="sheet-top">
   <div class="sheet-status">
     <span class="status-strong" id="selection-count">0 selected</span>
@@ -66,6 +154,9 @@
   </table>
 </div>
 
+<script>
+document.getElementById("order-show-all").addEventListener("change", function (e) { e.target.form.submit(); });
+</script>
 <script>
 (function () {
   // Every column can be shown or hidden, filtered by typing, and sorted by

@@ -456,7 +456,8 @@ class StockReport(models.Model):
     Filed through the API by the public site, which has verified the reporter
     with SSO. Reports are kept. Their status moves forward through
     StockReportChange rows, and Resolved is one of the statuses rather than a
-    separate state.
+    separate state. Whether something is on order is recorded on OrderLine,
+    not here.
     """
 
     class Kind(models.TextChoices):
@@ -464,9 +465,6 @@ class StockReport(models.Model):
         OUT = "out", "Out of stock"
 
     class Status(models.TextChoices):
-        ORDER_PLACED = "order_placed", "Order placed"
-        ORDER_QUEUED = "order_queued", "Order queued"
-        ORDER_RECEIVED = "order_received", "Order received, not yet processed"
         PART_UNAVAILABLE = "part_unavailable", "Part unavailable"
         NOT_RESTOCKED = "not_restocked", "Part will not be restocked"
         OTHER = "other", "Other (see notes)"

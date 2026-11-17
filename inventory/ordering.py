@@ -148,3 +148,54 @@ def lead_time_days(lines):
         if line.ordered_at and line.received_at
     ]
     return round(sum(spans) / len(spans), 1) if spans else None
+
+
+OPEN_STATUSES = (OrderLine.Status.NEEDED, OrderLine.Status.ORDERED)
+
+
+def order_rows(show_all=False):
+    """One row per active part for the merged stock page.
+
+    By default only parts with an unresolved report or an open order line are
+    included. `show_all` includes every active part, so a buyer can plan from the
+    full stock picture.
+    """
+    from .models import Part, StockReport
+
+    reports_by_part = {}
+    for report in StockReport.objects.filter(resolved_at__isnull=True).order_by("reported_at", "id"):
+        reports_by_part.setdefault(report.part_id, []).append(report)
+    lines_by_part = {}
+    for line in OrderLine.objects.filter(status__in=OPEN_STATUSES).order_by("created_at", "id"):
+        lines_by_part.setdefault(line.part_id, []).append(line)
+
+    parts = (
+        Part.objects.filter(status=Part.Status.ACTIVE)
+        .select_related("location")
+        .prefetch_related("price_observations")
+        .order_by("part_number")
+    )
+    rows = []
+    now = timezone.now()
+    for part in parts:
+        reports = reports_by_part.get(part.pk, [])
+        lines = lines_by_part.get(part.pk, [])
+        for line in lines:
+            line.days_since = days_since_change(line, now)
+        if not show_all and not reports and not lines:
+            continue
+        rows.append(
+            {
+                "part": part,
+                "on_floor": part.on_floor,
+                "backstock": part.in_backstock,
+                "total": part.total_on_hand,
+                "minimum": part.min_quantity,
+                "maximum": part.max_quantity,
+                "supplier": supplier_of(part),
+                "reports": reports,
+                "lines": lines,
+                "suggested": suggested_quantity(part),
+            }
+        )
+    return rows
