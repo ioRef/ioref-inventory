@@ -143,13 +143,16 @@ class LifecycleTests(TestCase):
         self.assertIsNotNone(self.line.ordered_at)
         self.assertEqual(OrderLineChange.objects.get().new_status, "ordered")
 
-    def test_receiving_adds_to_backstock_and_closes_the_line(self):
+    def test_receiving_records_the_quantity_and_changes_no_stock(self):
         ordering.mark_ordered(self.line, self.user)
-        ordering.receive(self.line, self.user, 10)
+        events_before = StockEvent.objects.count()
+        ordering.receive(self.line, self.user, 8)
         self.line.refresh_from_db()
         self.assertEqual(self.line.status, OrderLine.Status.RECEIVED)
+        self.assertEqual(self.line.quantity_received, 8)
         self.assertIsNotNone(self.line.received_at)
-        self.assertEqual(self.part.in_backstock, 13)  # 3 counted before, plus 10 received
+        self.assertEqual(self.part.in_backstock, 3)  # unchanged: only a count changes stock
+        self.assertEqual(StockEvent.objects.count(), events_before)
 
     def test_receiving_needs_a_positive_quantity(self):
         with self.assertRaises(ValueError):
@@ -219,14 +222,6 @@ class EstimateAndVendorTests(TestCase):
         line.save()
         self.assertEqual(ordering.days_since_change(line), 5)
 
-    def test_lead_time_averages_received_lines(self):
-        now = timezone.now()
-        a = OrderLine(ordered_at=now - timedelta(days=4), received_at=now)
-        b = OrderLine(ordered_at=now - timedelta(days=8), received_at=now)
-        self.assertEqual(ordering.lead_time_days([a, b]), 6.0)
-        self.assertIsNone(ordering.lead_time_days([]))
-
-
 class OrderAdminAccessTests(TestCase):
     def setUp(self):
         self.part = Part.objects.create(part_number="2006", short_name="Screw")
@@ -251,22 +246,20 @@ class OrderAdminAccessTests(TestCase):
 
     def test_student_cannot_receive_a_line(self):
         self.client.force_login(self.student)
-        response = self.client.post(
-            reverse("admin:inventory_orderline_receive", args=[self.line.pk]), {"quantity_received": 3}
-        )
+        response = self.client.post(reverse("admin:inventory_orderline_receive", args=[self.line.pk]), {"quantity_received": 8})
         self.assertEqual(response.status_code, 403)
         self.line.refresh_from_db()
         self.assertEqual(self.line.status, OrderLine.Status.NEEDED)
 
     def test_order_manager_can_receive_a_line(self):
         self.client.force_login(self.admin_user)
-        response = self.client.post(
-            reverse("admin:inventory_orderline_receive", args=[self.line.pk]), {"quantity_received": 3}
-        )
+        response = self.client.post(reverse("admin:inventory_orderline_receive", args=[self.line.pk]), {"quantity_received": 8})
         self.assertRedirects(response, reverse("admin:inventory_stockreport_changelist"), fetch_redirect_response=False)
         self.line.refresh_from_db()
         self.assertEqual(self.line.status, OrderLine.Status.RECEIVED)
-        self.assertEqual(StockEvent.objects.filter(kind="backstock", quantity=3).count(), 1)
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.quantity_received, 8)
+        self.assertFalse(StockEvent.objects.filter(kind="backstock", recorded_by=self.admin_user).exists())
 
 
 class SupplierFilterTests(TestCase):
@@ -389,3 +382,156 @@ class MergedStockPageTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["adminform"].form.initial["quantity"], "7")
         self.assertEqual(response.context["adminform"].form.initial["part"], str(self.part.pk))
+
+
+class QueueTests(TestCase):
+    URL = "/admin/inventory/stockreport/orders/queue/"
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username="admin@andrew.cmu.edu", password="x")
+        self.client.force_login(self.user)
+        self.a = Part.objects.create(part_number="0001", short_name="10Ω resistor", unit="pack of 10")
+        self.b = Part.objects.create(part_number="0002", short_name="22Ω resistor", unit="each")
+
+    def test_entered_quantities_become_needed_lines(self):
+        self.client.post(self.URL, {f"qty_{self.a.pk}": "10", f"qty_{self.b.pk}": ""})
+
+        line = OrderLine.objects.get()
+        self.assertEqual(line.part, self.a)
+        self.assertEqual(line.quantity, 10)
+        self.assertEqual(line.unit, "pack of 10")
+        self.assertEqual(line.status, OrderLine.Status.NEEDED)
+        self.assertEqual(line.source, OrderLine.Source.MANUAL)
+        self.assertEqual(line.created_by, self.user)
+
+    def test_blank_and_zero_rows_are_skipped(self):
+        response = self.client.post(self.URL, {f"qty_{self.a.pk}": "0", f"qty_{self.b.pk}": "  "}, follow=True)
+
+        self.assertFalse(OrderLine.objects.exists())
+        self.assertContains(response, "Type a quantity in at least one row first.")
+
+    def test_a_bad_quantity_queues_nothing(self):
+        response = self.client.post(self.URL, {f"qty_{self.a.pk}": "10", f"qty_{self.b.pk}": "ten"}, follow=True)
+
+        self.assertFalse(OrderLine.objects.exists())
+        self.assertContains(response, "Quantities must be whole numbers")
+
+    def test_queue_is_listed_above_the_parts_table(self):
+        self.client.post(self.URL, {f"qty_{self.a.pk}": "4"})
+
+        response = self.client.get("/admin/inventory/stockreport/")
+        self.assertEqual(len(response.context["queue_lines"]), 1)
+        self.assertContains(response, "To order (1)")
+        self.assertLess(response.content.index(b"To order (1)"), response.content.index(b'class="orders-table"'))
+
+    def test_queueing_needs_manage_orders(self):
+        staff = get_user_model().objects.create_user(username="student@andrew.cmu.edu", password="x", is_staff=True)
+        self.client.force_login(staff)
+
+        response = self.client.post(self.URL, {f"qty_{self.a.pk}": "4"})
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(OrderLine.objects.exists())
+
+
+class QueueMergeAndSupplierViewTests(TestCase):
+    URL = "/admin/inventory/stockreport/orders/queue/"
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username="admin@andrew.cmu.edu", password="x")
+        self.client.force_login(self.user)
+        self.a = Part.objects.create(part_number="0001", short_name="10Ω resistor", unit="each")
+        self.b = Part.objects.create(part_number="0002", short_name="22Ω resistor", unit="each")
+        PriceObservation.objects.create(part=self.a, price=Decimal("1.00"), supplier="Amazon")
+        PriceObservation.objects.create(part=self.b, price=Decimal("1.00"), supplier="Digi-Key")
+
+    def test_queueing_again_adds_to_the_needed_line(self):
+        self.client.post(self.URL, {f"qty_{self.a.pk}": "4"})
+        self.client.post(self.URL, {f"qty_{self.a.pk}": "10"})
+
+        line = OrderLine.objects.get()
+        self.assertEqual(line.quantity, 14)
+        self.assertEqual(line.status, OrderLine.Status.NEEDED)
+
+    def test_an_ordered_line_is_not_grown(self):
+        ordered = OrderLine.objects.create(part=self.a, quantity=4, unit="each", status=OrderLine.Status.ORDERED)
+        self.client.post(self.URL, {f"qty_{self.a.pk}": "10"})
+
+        ordered.refresh_from_db()
+        self.assertEqual(ordered.quantity, 4)
+        self.assertEqual(OrderLine.objects.filter(part=self.a, status=OrderLine.Status.NEEDED).get().quantity, 10)
+
+    def test_supplier_view_lists_open_lines_for_that_supplier_only(self):
+        OrderLine.objects.create(part=self.a, quantity=4, unit="each", status=OrderLine.Status.NEEDED)
+        OrderLine.objects.create(part=self.a, quantity=2, unit="each", status=OrderLine.Status.ORDERED)
+        OrderLine.objects.create(part=self.b, quantity=9, unit="each", status=OrderLine.Status.NEEDED)
+
+        amazon = self.client.get("/admin/inventory/stockreport/?supplier=Amazon")
+        self.assertEqual(sorted(line.quantity for line in amazon.context["queue_lines"]), [2, 4])
+        self.assertContains(amazon, "Amazon: open lines (2)")
+
+    def test_front_page_lists_only_lines_still_to_order(self):
+        OrderLine.objects.create(part=self.a, quantity=2, unit="each", status=OrderLine.Status.ORDERED)
+        OrderLine.objects.create(part=self.b, quantity=9, unit="each", status=OrderLine.Status.NEEDED)
+
+        page = self.client.get("/admin/inventory/stockreport/")
+        self.assertEqual([line.quantity for line in page.context["queue_lines"]], [9])
+
+    def test_vendor_names_link_to_their_supplier_view(self):
+        OrderLine.objects.create(part=self.a, quantity=4, unit="each", status=OrderLine.Status.NEEDED)
+
+        page = self.client.get("/admin/inventory/stockreport/")
+        self.assertContains(page, 'href="?supplier=Amazon"')
+
+
+class StockPageLayoutTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username="admin@andrew.cmu.edu", password="x")
+        self.client.force_login(self.user)
+        self.part = Part.objects.create(part_number="0001", short_name="10Ω resistor", unit="pack of 10")
+        self.line = OrderLine.objects.create(part=self.part, quantity=4, unit="pack of 10", status=OrderLine.Status.NEEDED)
+        StockReport.objects.create(part=self.part, kind="out", reported_by="x")
+
+    def test_each_order_line_links_to_its_notes(self):
+        page = self.client.get("/admin/inventory/stockreport/")
+        self.assertContains(page, f'href="/admin/inventory/orderline/{self.line.pk}/change/"')
+
+    def test_order_box_shows_the_unit_it_counts_in(self):
+        page = self.client.get("/admin/inventory/stockreport/?all=1")
+        self.assertContains(page, '<span class="qty-unit">pack of 10</span>')
+
+    def test_on_floor_and_backstock_columns_are_gone_and_min_max_start_hidden(self):
+        page = self.client.get("/admin/inventory/stockreport/")
+        self.assertNotContains(page, "On floor")
+        self.assertNotContains(page, "Backstock")
+        self.assertContains(page, 'class="num col-min"')
+        self.assertContains(page, 'id="show-min"')
+
+
+class SupplierPartsFilterTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username="admin@andrew.cmu.edu", password="x")
+        self.client.force_login(self.user)
+        self.quiet = Part.objects.create(part_number="0001", short_name="10Ω resistor", unit="each")
+        self.other = Part.objects.create(part_number="0002", short_name="22Ω resistor", unit="each")
+        PriceObservation.objects.create(part=self.quiet, price=Decimal("1.00"), supplier="Amazon")
+        PriceObservation.objects.create(part=self.other, price=Decimal("1.00"), supplier="Digi-Key")
+        StockReport.objects.create(part=self.other, kind="out", reported_by="x")
+
+    def test_supplier_filter_only_narrows_the_current_view(self):
+        page = self.client.get("/admin/inventory/stockreport/?supplier=Amazon")
+
+        self.assertEqual(page.context["order_rows"], [])
+
+    def test_supplier_filter_applies_within_show_every_part(self):
+        page = self.client.get("/admin/inventory/stockreport/?all=1&supplier=Amazon")
+
+        self.assertEqual([row["part"].part_number for row in page.context["order_rows"]], ["0001"])
+        self.assertContains(page, "Parts from Amazon")
+
+    def test_dropdown_offers_only_suppliers_in_the_current_view(self):
+        quiet = self.client.get("/admin/inventory/stockreport/")
+        everything = self.client.get("/admin/inventory/stockreport/?all=1")
+
+        self.assertEqual(quiet.context["supplier_choices"], ["Digi-Key"])
+        self.assertEqual(everything.context["supplier_choices"], ["Amazon", "Digi-Key"])

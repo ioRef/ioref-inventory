@@ -6,7 +6,7 @@
   <h2 class="font-bold mb-2">Open lines by supplier</h2>
   <table class="w-full text-sm">
     <thead>
-      <tr><th class="text-left">Supplier</th><th class="text-right">Open lines</th><th class="text-right">Estimate</th><th class="text-right">Avg lead time (days)</th></tr>
+      <tr><th class="text-left">Supplier</th><th class="text-right">Open lines</th><th class="text-right">Estimate</th></tr>
     </thead>
     <tbody>
       {% for row in vendor_summary %}
@@ -14,7 +14,6 @@
         <td>{{ row.vendor }}</td>
         <td class="text-right">{{ row.open }}</td>
         <td class="text-right">{% if row.estimate is None %}-{% else %}${{ row.estimate }}{% endif %}</td>
-        <td class="text-right">{% if row.lead_days is None %}-{% else %}{{ row.lead_days }}{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>

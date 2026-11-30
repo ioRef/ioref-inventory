@@ -620,6 +620,11 @@ class OrderLine(models.Model):
     )
     ordered_at = models.DateTimeField(null=True, blank=True)
     received_at = models.DateTimeField(null=True, blank=True)
+    quantity_received = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="How many arrived, in this line's unit. A record only: it never changes stock.",
+    )
 
     class Meta:
         ordering = ("-created_at", "-id")

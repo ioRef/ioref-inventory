@@ -64,6 +64,28 @@ def default_purchase_link(part):
     return observation.purchase_link if observation and observation.purchase_link else ""
 
 
+def queue_order(part, quantity, user):
+    """Add `quantity` to the part's line that is still needed, or start one if there is none.
+
+    Only a line not yet ordered can grow. Once ordered, its quantity is what was
+    actually placed, so later entries get a line of their own.
+    """
+    line = OrderLine.objects.filter(part=part, status=OrderLine.Status.NEEDED).order_by("created_at", "id").first()
+    if line is None:
+        return OrderLine.objects.create(
+            part=part,
+            quantity=quantity,
+            unit=part.unit or "each",
+            purchase_link=default_purchase_link(part),
+            source=OrderLine.Source.MANUAL,
+            status=OrderLine.Status.NEEDED,
+            created_by=user,
+        )
+    line.quantity += quantity
+    line.save(update_fields=["quantity"])
+    return line
+
+
 def _set_status(line, user, new_status):
     now = timezone.now()
     OrderLineChange.objects.create(
@@ -90,27 +112,22 @@ def cancel(line, user):
 
 
 def receive(line, user, quantity_received):
-    """Add the received quantity to backstock and close the line.
+    """Close the line as received, and record how many arrived on it. Changes no stock count.
 
-    Stock events record counts rather than changes, so the new backstock count
-    is the current count plus what arrived. `quantity_received` is in the
-    part's own unit, which the buyer works out from the pack size.
+    Stock counts change only when someone counts the part. An arrived order is
+    not a count: the parts may be short, split, or still on a cart. So the
+    quantity is kept on the line for the record and no StockEvent is written.
+    `quantity_received` is in the line's own unit, so it compares directly with
+    the quantity ordered.
     """
     if not line.is_open:
         raise ValueError("Only an open line can be received.")
     if quantity_received < 1:
         raise ValueError("Received quantity must be at least one.")
     with transaction.atomic():
-        current = line.part.in_backstock or 0
-        StockEvent.objects.create(
-            part=line.part,
-            kind=StockEvent.Kind.BACKSTOCK,
-            quantity=current + quantity_received,
-            recorded_by=user,
-            note=f"Received against order line {line.pk}",
-        )
+        line.quantity_received = quantity_received
         line.received_at = _set_status(line, user, OrderLine.Status.RECEIVED)
-        line.save(update_fields=["status", "received_at"])
+        line.save(update_fields=["status", "received_at", "quantity_received"])
 
 
 def supplier_of(part):
@@ -138,16 +155,6 @@ def days_since_change(line, now=None):
     """
     last_change = line.changes.order_by("-changed_at", "-id").values_list("changed_at", flat=True).first()
     return ((now or timezone.now()) - (last_change or line.created_at)).days
-
-
-def lead_time_days(lines):
-    """Average days from ordered to received over the lines that have both. None if there are none."""
-    spans = [
-        (line.received_at - line.ordered_at).total_seconds() / 86400
-        for line in lines
-        if line.ordered_at and line.received_at
-    ]
-    return round(sum(spans) / len(spans), 1) if spans else None
 
 
 OPEN_STATUSES = (OrderLine.Status.NEEDED, OrderLine.Status.ORDERED)

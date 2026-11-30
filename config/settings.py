@@ -257,16 +257,16 @@ UNFOLD = {
                 "separator": False,
                 "items": [
                     {
-                        "title": "Stock reports",
+                        "title": "Quick inventory",
+                        "icon": "speed",
+                        "link": lambda r: reverse_lazy("admin:inventory_part_quick"),
+                    },
+                    {
+                        "title": "Parts ordering",
                         "icon": "flag",
                         "link": lambda r: reverse_lazy(
                             "admin:inventory_stockreport_changelist"
                         ),
-                    },
-                    {
-                        "title": "Quick inventory",
-                        "icon": "speed",
-                        "link": lambda r: reverse_lazy("admin:inventory_part_quick"),
                     },
                     {
                         "title": "Parts",

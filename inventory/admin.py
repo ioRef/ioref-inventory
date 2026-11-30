@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.db.models import Count
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -19,7 +20,7 @@ from unfold.widgets import UnfoldAdminSelect2Widget
 
 from . import grid, ordering, quick
 from .export import csv_response
-from .ordering import days_since_change, estimate, lead_time_days, order_rows, supplier_of
+from .ordering import days_since_change, estimate, order_rows, supplier_of
 from .models import (
     Category,
     Group,
@@ -489,6 +490,7 @@ class StockReportAdmin(ModelAdmin):
         return [
             path("data/", self.admin_site.admin_view(self.data_view), name="inventory_stockreport_data"),
             path("orders/bulk/", self.admin_site.admin_view(self.order_bulk_view), name="inventory_stockreport_orders_bulk"),
+            path("orders/queue/", self.admin_site.admin_view(self.order_queue_view), name="inventory_stockreport_orders_queue"),
             *super().get_urls(),
         ]
 
@@ -501,23 +503,73 @@ class StockReportAdmin(ModelAdmin):
             raise PermissionDenied
         can_order = request.user.has_perm("inventory.manage_orders")
         show_all = request.GET.get("all") == "1"
+        supplier = request.GET.get("supplier", "").strip()
+        # The supplier filter only narrows the rows already on screen; it never adds parts.
+        parts_rows = order_rows(show_all=show_all)
+        supplier_choices = sorted({row["supplier"] or "No supplier" for row in parts_rows})
+        if supplier:
+            parts_rows = [row for row in parts_rows if (row["supplier"] or "No supplier") == supplier]
+        queue_lines = list(
+            OrderLine.objects.filter(status__in=ordering.OPEN_STATUSES)
+            .select_related("part", "created_by")
+            .order_by("created_at", "id")
+        )
+        if supplier:
+            # A supplier's page shows everything open with that supplier, ordered or not, to see what is out.
+            queue_lines = [line for line in queue_lines if (supplier_of(line.part) or "No supplier") == supplier]
+        else:
+            queue_lines = [line for line in queue_lines if line.status == OrderLine.Status.NEEDED]
         return render(
             request,
             "admin/inventory/stockreport/change_list.html",
             {
                 **self.admin_site.each_context(request),
-                "title": "Stock reports",
+                "title": "Parts ordering",
                 "opts": self.model._meta,
                 "data_url": reverse("admin:inventory_stockreport_data"),
                 "action_url": request.path,
                 "order_bulk_url": reverse("admin:inventory_stockreport_orders_bulk"),
                 "can_order": can_order,
                 "show_all": show_all,
-                "order_rows": order_rows(show_all=show_all),
+                "order_rows": parts_rows,
+                "supplier_choices": supplier_choices,
                 "vendor_rows": vendor_summary(),
                 "add_order_url": reverse("admin:inventory_orderline_add"),
+                "queue_url": reverse("admin:inventory_stockreport_orders_queue"),
+                "queue_lines": queue_lines,
+                "supplier": supplier,
             },
         )
+
+    def order_queue_view(self, request):
+        """Add the quantities typed on the stock page to the to-order list. Blank or zero rows are skipped."""
+        if request.method != "POST":
+            return redirect("admin:inventory_stockreport_changelist")
+        if not request.user.has_perm("inventory.manage_orders"):
+            raise PermissionDenied
+        wanted = {}
+        bad = []
+        for key, raw in request.POST.items():
+            if not key.startswith("qty_") or not key[4:].isdigit():
+                continue
+            raw = raw.strip()
+            if raw in ("", "0"):
+                continue
+            if not raw.isdigit():
+                bad.append(key[4:])
+                continue
+            wanted[int(key[4:])] = int(raw)
+        parts = {part.pk: part for part in Part.objects.filter(pk__in=wanted)}
+        if bad or len(parts) != len(wanted):
+            messages.error(request, "Nothing was queued. Quantities must be whole numbers, and each part must exist.")
+        elif not wanted:
+            messages.error(request, "Type a quantity in at least one row first.")
+        else:
+            with transaction.atomic():
+                for pk, quantity in wanted.items():
+                    ordering.queue_order(parts[pk], quantity, request.user)
+            messages.success(request, f"Queued {len(wanted)} part(s) to order.")
+        return redirect(_stock_page_url(request))
 
     def order_bulk_view(self, request):
         """Mark selected order lines ordered or cancelled. Receiving has its own page, since it needs a quantity."""
@@ -540,9 +592,11 @@ class StockReportAdmin(ModelAdmin):
                 except ValueError:
                     skipped += 1
             verb = "marked ordered" if action == "mark_ordered" else "cancelled"
-            messages.success(request, f"{done} {verb}; {skipped} skipped (wrong status for that action).")
-        url = reverse("admin:inventory_stockreport_changelist")
-        return redirect(f"{url}?all=1" if request.POST.get("show_all") == "1" else url)
+            text = f"{done} {verb}."
+            if skipped:
+                text += f" {skipped} skipped: not in a state that allows this."
+            messages.success(request, text)
+        return redirect(_stock_page_url(request))
 
     def data_view(self, request):
         if not self.has_view_or_change_permission(request):
@@ -618,11 +672,12 @@ class SupplierFilter(admin.SimpleListFilter):
         return queryset.filter(pk__in=keep)
 
 
+
 class ReceiveForm(forms.Form):
     quantity_received = forms.IntegerField(
         min_value=1,
-        label="Received, in the part's own unit",
-        help_text="Enter the count in the part's unit, not the purchase unit. A pack of 10 bought as one line is 10 here.",
+        label="Quantity received",
+        help_text="In this line's unit, the same unit as the quantity ordered, so the two compare directly. Recorded only; it does not change stock.",
     )
 
 
@@ -653,6 +708,7 @@ class OrderLineAdmin(ModelAdmin):
         "created_by",
         "ordered_at",
         "received_at",
+        "quantity_received",
     )
     actions = ("mark_ordered", "cancel_lines")
     change_list_template = "admin/inventory/orderline/change_list.html"
@@ -738,7 +794,8 @@ class OrderLineAdmin(ModelAdmin):
                 else:
                     messages.success(
                         request,
-                        f"Received {form.cleaned_data['quantity_received']} of {line.part.part_number}. Backstock updated.",
+                        f"Recorded {form.cleaned_data['quantity_received']} of {line.quantity} received for "
+                        f"{line.part.part_number}. Stock counts were not changed; count the part to update backstock.",
                     )
                     return redirect("admin:inventory_stockreport_changelist")
         else:
@@ -790,15 +847,23 @@ class OrderLineAdmin(ModelAdmin):
         return initial
 
 
+def _stock_page_url(request):
+    """Back to the stock page, keeping the view the user was on (every part, and which supplier)."""
+    params = {}
+    if request.POST.get("show_all") == "1":
+        params["all"] = "1"
+    if request.POST.get("supplier"):
+        params["supplier"] = request.POST["supplier"]
+    url = reverse("admin:inventory_stockreport_changelist")
+    return f"{url}?{urlencode(params)}" if params else url
+
+
 def vendor_summary():
-    """Open lines grouped by supplier, with the estimate and lead time for each."""
+    """Open lines grouped by supplier, with the estimate for each."""
     open_lines = list(
         OrderLine.objects.filter(status__in=(OrderLine.Status.NEEDED, OrderLine.Status.ORDERED))
         .select_related("part")
         .order_by("id")
-    )
-    received = list(
-        OrderLine.objects.filter(status=OrderLine.Status.RECEIVED).exclude(ordered_at=None).select_related("part")
     )
     groups = {}
     for line in open_lines:
@@ -806,13 +871,11 @@ def vendor_summary():
     rows = []
     for supplier, lines in sorted(groups.items()):
         totals = [value for value in (estimate(line) for line in lines) if value is not None]
-        supplier_received = [line for line in received if (supplier_of(line.part) or "No supplier") == supplier]
         rows.append(
             {
                 "vendor": supplier,
                 "open": len(lines),
                 "estimate": sum(totals, Decimal("0")) if totals else None,
-                "lead_days": lead_time_days(supplier_received),
             }
         )
     return rows

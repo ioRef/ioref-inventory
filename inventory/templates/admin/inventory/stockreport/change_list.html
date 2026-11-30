@@ -34,11 +34,20 @@
   .orders-panel th, .orders-panel td { padding: .35rem .5rem; border-bottom: 1px solid #f2f2f2; text-align: left; vertical-align: top; }
   .orders-panel th.num, .orders-panel td.num { text-align: right; white-space: nowrap; }
   .orders-panel thead th { background: #f2f2f2; }
+  .orders-panel table.orders-table thead th { position: sticky; top: 0; z-index: 1; box-shadow: inset 0 -1px 0 #c4c4c4; }
   .orders-panel tr.needs td { background: #fdfdfd; }
   .orders-panel .line { display: block; margin-bottom: .25rem; }
   .orders-panel .summary-note { font-size: .8rem; color: #636466; }
   .orders-panel .filter-row { display: flex; align-items: center; gap: .75rem; margin-bottom: .5rem; }
   .reports-heading { font-weight: 700; font-size: 1.1rem; margin: 1.5rem 0 .25rem; }
+  .orders-panel .queue-heading { font-weight: 700; font-size: 1rem; margin: 1rem 0 .4rem; }
+  .orders-panel table.queue-table { width: 100%; border-collapse: collapse; font-size: .9rem; margin-bottom: .5rem; }
+  .orders-panel table.queue-table th, .orders-panel table.queue-table td { padding: .35rem .5rem; border-bottom: 1px solid #f2f2f2; text-align: left; vertical-align: top; }
+  .orders-panel table.queue-table th.num, .orders-panel table.queue-table td.num { text-align: right; }
+  .orders-panel .qty-input { width: 6rem; padding: .25rem .4rem; font-size: .95rem; }
+  .orders-panel .qty-unit { margin-left: .4rem; color: #636466; font-size: .9rem; }
+  table.orders-table .col-min, table.orders-table .col-max { display: none; }
+  table.orders-table.show-min .col-min, table.orders-table.show-max .col-max { display: table-cell; }
 </style>
 {% endblock %}
 
@@ -47,14 +56,13 @@
   <h2>Orders by supplier</h2>
   {% if vendor_rows %}
   <table>
-    <thead><tr><th>Supplier</th><th class="num">Open lines</th><th class="num">Estimate</th><th class="num">Avg lead time (days)</th></tr></thead>
+    <thead><tr><th>Supplier</th><th class="num">Open lines</th><th class="num">Estimate</th></tr></thead>
     <tbody>
       {% for row in vendor_rows %}
       <tr>
-        <td>{{ row.vendor }}</td>
+        <td><a href="?supplier={{ row.vendor|urlencode }}{% if show_all %}&amp;all=1{% endif %}">{{ row.vendor }}</a></td>
         <td class="num">{{ row.open }}</td>
         <td class="num">{% if row.estimate is None %}-{% else %}${{ row.estimate }}{% endif %}</td>
-        <td class="num">{% if row.lead_days is None %}-{% else %}{{ row.lead_days }}{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -66,25 +74,82 @@
 
   <form method="get" class="filter-row">
     <label><input type="checkbox" name="all" value="1" id="order-show-all" {% if show_all %}checked{% endif %}> Show every active part, for planning</label>
+    <label>Supplier
+      <select name="supplier" id="order-supplier">
+        <option value="">All suppliers</option>
+        {% for name in supplier_choices %}<option value="{{ name }}" {% if name == supplier %}selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
     <noscript><button type="submit" class="btn">Apply</button></noscript>
+  </form>
+
+  <form method="post" action="{{ queue_url }}" id="queue-form">
+    {% csrf_token %}
+    <input type="hidden" name="show_all" value="{% if show_all %}1{% endif %}">
+    <input type="hidden" name="supplier" value="{{ supplier }}">
   </form>
 
   <form method="post" action="{{ order_bulk_url }}" id="order-bulk-form">
     {% csrf_token %}
     <input type="hidden" name="show_all" value="{% if show_all %}1{% endif %}">
+    <input type="hidden" name="supplier" value="{{ supplier }}">
     {% if can_order %}
     <div class="sheet-actions" style="margin-bottom:.5rem">
       <button type="submit" name="action" value="mark_ordered" class="btn primary">Mark selected ordered</button>
       <button type="submit" name="action" value="cancel" class="btn">Cancel selected</button>
     </div>
     {% endif %}
-    <table>
+    {% if supplier %}
+    <h3 class="queue-heading">{{ supplier }}: open lines ({{ queue_lines|length }}) <a href="?{% if show_all %}all=1{% endif %}" class="summary-note">Show all suppliers</a></h3>
+    {% else %}
+    <h3 class="queue-heading">To order ({{ queue_lines|length }})</h3>
+    {% endif %}
+    {% if queue_lines %}
+    <table class="queue-table">
+      <thead>
+        <tr>
+          {% if can_order %}<th></th>{% endif %}
+          <th>Part</th><th>Name</th><th class="num">Quantity</th><th>Unit</th><th>Status</th><th>Supplier</th><th>Link</th><th>Queued</th>{% if can_order %}<th></th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for line in queue_lines %}
+        <tr>
+          {% if can_order %}<td><input type="checkbox" name="line" value="{{ line.pk }}" aria-label="Select order line"></td>{% endif %}
+          <td class="part-number">{{ line.part.part_number }}</td>
+          <td>{{ line.part.short_name }}</td>
+          <td class="num">{{ line.quantity }}</td>
+          <td>{{ line.unit }}</td>
+          <td>{{ line.get_status_display }}</td>
+          <td>{{ line.part.latest_price.supplier|default:"-" }}</td>
+          <td>{% if line.purchase_link %}<a href="{{ line.purchase_link }}" target="_blank" rel="noopener">Open link</a>{% else %}-{% endif %}</td>
+          <td>{{ line.created_at|date:"M j" }}{% if line.created_by %}, {{ line.created_by }}{% endif %}</td>
+          {% if can_order %}<td><a href="{% url 'admin:inventory_orderline_change' line.pk %}">Notes</a></td>{% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    {% if supplier %}
+    <p class="summary-note">Nothing open with {{ supplier }}.</p>
+    {% else %}
+    <p class="summary-note">Nothing queued. Type a quantity in a part's Order box below and press Add to queue.</p>
+    {% endif %}
+    {% endif %}
+
+    <div class="sheet-actions" style="margin:.75rem 0 .5rem">
+      <h3 class="queue-heading" style="margin:0 1rem 0 0">{% if supplier %}Parts from {{ supplier }}{% else %}Parts{% endif %}</h3>
+      <label style="margin-right:.75rem"><input type="checkbox" id="show-min"> Min</label>
+      <label style="margin-right:1rem"><input type="checkbox" id="show-max"> Max</label>
+      {% if can_order %}<button type="submit" form="queue-form" class="btn primary">Add to queue</button>{% endif %}
+    </div>
+    <table class="orders-table">
       <thead>
         <tr>
           <th>Part</th><th>Name</th><th>Supplier</th>
-          <th class="num">On floor</th><th class="num">Backstock</th><th class="num">Total</th>
-          <th class="num">Min</th><th class="num">Max</th>
-          <th>Reports</th><th>Orders</th><th></th>
+          <th class="num">Total</th>
+          <th class="num col-min">Min</th><th class="num col-max">Max</th>
+          <th>Reports</th><th>Orders</th><th>{% if can_order %}Order qty{% endif %}</th>
         </tr>
       </thead>
       <tbody>
@@ -93,11 +158,9 @@
           <td class="part-number">{{ row.part.part_number }}</td>
           <td>{{ row.part.short_name }}</td>
           <td>{{ row.supplier|default:"-" }}</td>
-          <td class="num">{% if row.on_floor is None %}-{% else %}{{ row.on_floor }}{% endif %}</td>
-          <td class="num">{% if row.backstock is None %}-{% else %}{{ row.backstock }}{% endif %}</td>
           <td class="num">{% if row.total is None %}-{% else %}{{ row.total }}{% endif %}</td>
-          <td class="num">{{ row.minimum|default_if_none:"-" }}</td>
-          <td class="num">{{ row.maximum|default_if_none:"-" }}</td>
+          <td class="num col-min">{{ row.minimum|default_if_none:"-" }}</td>
+          <td class="num col-max">{{ row.maximum|default_if_none:"-" }}</td>
           <td>{% for report in row.reports %}<span class="line">{{ report.get_kind_display }}, {{ report.reported_by }}, {{ report.reported_at|date:"M j" }}</span>{% empty %}-{% endfor %}</td>
           <td>
             {% for line in row.lines %}
@@ -105,18 +168,28 @@
               {% if can_order %}<label><input type="checkbox" name="line" value="{{ line.pk }}"></label>{% endif %}
               {{ line.quantity }} {{ line.unit }}, {{ line.get_status_display }}, {{ line.days_since }} d since change
               {% if line.purchase_link %}, <a href="{{ line.purchase_link }}" target="_blank" rel="noopener">Open link</a>{% endif %}
-              {% if can_order %}, <a href="{% url 'admin:inventory_orderline_receive' line.pk %}">Receive</a>{% endif %}
+              {% if can_order %}, <a href="{% url 'admin:inventory_orderline_receive' line.pk %}">Receive</a>, <a href="{% url 'admin:inventory_orderline_change' line.pk %}">Notes</a>{% endif %}
             </span>
             {% empty %}-{% endfor %}
           </td>
-          <td>{% if can_order %}<a href="{{ add_order_url }}?part={{ row.part.pk }}&amp;quantity={{ row.suggested }}&amp;unit={{ row.part.unit|urlencode }}">Add order</a>{% endif %}</td>
+          <td>{% if can_order %}<input type="number" min="0" step="1" name="qty_{{ row.part.pk }}" form="queue-form" class="qty-input" placeholder="{{ row.suggested }}" aria-label="Quantity to order for {{ row.part.part_number }}"><span class="qty-unit">{{ row.part.unit|default:"each" }}</span>{% endif %}</td>
         </tr>
         {% empty %}
-        <tr><td colspan="11" class="summary-note">Nothing needs ordering right now. Tick "Show every active part" to plan from the full list.</td></tr>
+        <tr><td colspan="9" class="summary-note">{% if supplier %}No active parts from {{ supplier }}.{% else %}Nothing needs ordering right now. Tick "Show every active part" to plan from the full list.{% endif %}</td></tr>
         {% endfor %}
       </tbody>
     </table>
   </form>
+  <script>
+    (function () {
+      const table = document.querySelector("table.orders-table");
+      [["show-min", "show-min"], ["show-max", "show-max"]].forEach(([boxId, cls]) => {
+        const box = document.getElementById(boxId);
+        if (!box || !table) return;
+        box.addEventListener("change", () => table.classList.toggle(cls, box.checked));
+      });
+    })();
+  </script>
 </section>
 
 <h2 class="reports-heading">All reports</h2>
@@ -156,6 +229,7 @@
 
 <script>
 document.getElementById("order-show-all").addEventListener("change", function (e) { e.target.form.submit(); });
+document.getElementById("order-supplier").addEventListener("change", function (e) { e.target.form.submit(); });
 </script>
 <script>
 (function () {

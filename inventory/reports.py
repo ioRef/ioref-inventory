@@ -18,7 +18,7 @@ def notify(report):
         f"{report.reported_by} reported that {report.part.part_number} "
         f"({report.part.short_name}) {verb}.\n\n"
         f"Reported at {timezone.localtime(report.reported_at):%Y-%m-%d %H:%M %Z}.\n"
-        "Resolve it in the inventory admin under Stock reports."
+        "Resolve it in the inventory admin under Parts ordering."
     )
     try:
         send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, recipients)
